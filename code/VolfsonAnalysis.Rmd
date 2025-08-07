@@ -1,0 +1,1238 @@
+---
+title: "Volfson manuscript analysis"
+output: html_document
+date: "2025-06-25"
+editor_options: 
+  chunk_output_type: console
+---
+
+```{r setup, echo=FALSE, message=FALSE, warning=FALSE}
+library(ggplot2); theme_set(
+  theme_bw(14) +
+    theme(panel.grid.major = element_blank(),
+          panel.grid.minor = element_blank(),
+          panel.border = element_rect(colour="black", fill=NA, size=1),
+          axis.text=element_text(colour="black"),
+          axis.ticks=element_line(colour="black"),
+          legend.key = element_blank(),
+          strip.text.x = element_text(size = 10,margin = margin( b = 2, t = 2) ),
+          strip.background = element_rect(fill="transparent", colour="black")))
+library(dplyr)
+library(readxl)
+library(knitr)
+library(tidyr)
+library(stringr)
+library(forcats)
+library(ggbeeswarm)
+library(ggthemes)
+library(ComplexHeatmap)
+library(apird) #API for the research database
+library(data.table)
+library(annotables)
+library(edgeR)
+library(geneSetTools) # For barcode plots
+library(RNAseQC) #install_github('benaroyaresearch/RNAseQC')
+library(ggrepel)
+library(tidyr)
+
+opts_chunk$set(fig.width=6, fig.height=3.5, cache = TRUE, echo=FALSE, warning=FALSE, message=FALSE)
+opts_knit$set(root.dir = "/Users/hdeberg/Box/Morawski_Dooms_Volfson")
+
+options(stringsAsFactors = FALSE)
+#Set random seed
+set.seed(31415)
+
+```
+
+```{r set_up_directories, cache = TRUE}
+
+baseDir <- "/Users/hdeberg/Box/Morawski_Dooms_Volfson"
+dataDir <- file.path(baseDir, "data")
+plotsDir <- file.path(baseDir, "plots")
+tablesDir <- file.path(baseDir, "tables")
+
+```
+
+```{r get_data}
+# #Use apird function to get project data
+# project <- "P253-3"
+# 
+# getGcqProjectInfo(project)
+# libids <- getProjectLibs(project, searchType = "regex")
+# 
+# anno <- getAnno(libids)
+# metrics <- getMetrics(libids)
+# counts <- getGeneCounts(libids)
+# 
+# #Save for offline analysis
+# save(anno,
+#      metrics,
+#      counts,
+#      file = file.path(dataDir,"P253_3Data.Rdata"))
+
+load(file.path(dataDir,
+               "P253_3Data.Rdata"))
+
+```
+
+```{r colors}
+
+stimColors <- c("Control" = "#0072B2",
+              "IFNG" = "#E69F00",
+              "IL13" = "#009E73",
+              "IL17A" = "#CC79A7")
+
+
+```
+
+```{r clean_data}
+
+
+metrics$libid <- str_extract(metrics$libid_fcid, "lib[0-9]+")
+
+design <- full_join(anno, metrics, by = c("libid"))
+counts <- t(counts) 
+
+colnames(counts) <- str_extract(colnames(counts), "lib[0-9]+")
+
+#Make sure the order of libs in counts and design match. 
+counts <- counts[,design$libid]
+
+design <- design %>%
+  dplyr::mutate(time = recode(studyGroup, `03 hours` = "3 hours"))
+
+design$sampleRow <- str_extract(design$sampleWell, "[A-H]")
+
+design$sampleColumn <- design$sampleWell %>% 
+  str_extract("[0-9]+") %>%
+  str_remove("^0") %>%
+  as.numeric()
+
+#Abbreviate possible stim columns
+
+design <- design %>%
+  dplyr::mutate(stim = case_when(stimulation == "100ng/mL rhm gamma IFN + IC" ~ "IFNG",
+                                 stimulation == "100ng/mL rhm IL-13 + IC" ~ "IL13",
+                                 stimulation == "100ng/mL rhm IL-17a + IC" ~ "IL17A",
+                                 stimulation == "100ng/mL rhm IL-22 + IC" ~ "IL22",
+                                 stimulation == "100ng/mL rhm IL-26 + IC" ~ "IL26",
+                                 stimulation == "100ng/mL rhm IL-9 + ImmunoCult" ~ "IL9",
+                                 stimulation == "1x Immunocult (aCD3/aCD28/aCD2)" ~ "Control",
+                                 stimulation == "Untreated" ~ "Untreated"),
+                stim = as.factor(stim))
+
+design$stimTime <- paste(design$stim, design$time, sep = "_")
+
+#Subset to 24 hours IFNG, IL13, IL17A samples
+
+design <- design %>%
+  dplyr::filter(stim %in% c("Control",
+                            "IFNG",
+                            "IL13",
+                            "IL17A"),
+                time == "24 hours",
+                cellType == "Fibroblasts") %>%
+  droplevels()
+
+design$stim <- factor(design$stim, levels = c("Control", "IFNG", "IL13", "IL17A"))
+# design$stim <- factor(design$stim, levels = c("Untreated",
+#                                               "Control", 
+#                                               "IFNG", 
+#                                               "IL13", 
+#                                               "IL17A"))
+
+counts <- counts[,design$libid]
+```
+
+
+# RNAseq Quality Control
+
+```{r set_qc_cuts}
+
+#Set QC cuts
+alignCut = 70
+totalReadsCut = 1
+medianCvCut = 0.85
+
+design$qcPass <- design$fastq_total_reads > totalReadsCut*10^6 &
+  design$pct_aligned > alignCut &
+  design$median_cv_coverage < medianCvCut 
+```
+
+## Reads per library
+
+RNA-seq library quality is assessed and low-quality libraries are removed. The plot below displays the number of reads per library, with libraries ordered from least to most reads. The horizontal line indicates `r total_reads_cut` million reads for library. Libraries with fewer reads than this are removed from analysis. 
+
+```{r qcplots_total_reads, fig.width=7, fig.height=3.5}
+#Make a barplot of total reads. Arrange libraries from lowest number of reads to highest.
+
+
+gTotReads <- ggplot(data = design, 
+       aes(x=reorder(libid, fastq_total_reads),
+           y=fastq_total_reads/10^6,
+           fill = stim)) +
+  geom_bar(stat="identity")+
+  geom_hline(yintercept = totalReadsCut) +
+  labs(x="Library", y="Total reads in millions", fill = "") +
+  theme(text = element_text(size=12)) +
+  theme(axis.text.x = element_blank(),
+        axis.ticks.x = element_blank())+
+  guides(fill=guide_legend(nrow=8))
+
+print(gTotReads)
+
+# pdf(file.path(plotsDir,
+#               "TotalReads.pdf"),
+#     height=4,
+#     width = 6)
+# 
+# print(gTotReads)
+# 
+# invisible(dev.off())
+
+
+
+
+```
+
+## Percent alignment and gene coverage
+
+The following plot shows percent alignment (higher is better) and the median CV of coverage (a measure of how evenly reads cover genes, lower is better) of samples that passed the cutoff for number of reads. Lines marking the position of quality control cuts are shown. Samples in the upper left box pass quality control. The cutoffs select libraries with alignment over `r align_cut`% and a median CV of coverage of less than `r median_cv_cut`. All samples that pass the total reads cut also pass the median CV and percent alignment cuts. 
+
+```{r qc_cut_plot, fig.width=6, fig.height=4}
+
+ggplot(data = design[design$fastq_total_reads > totalReadsCut*10^6, ]) +
+  geom_point(aes(x=median_cv_coverage, 
+                 y=pct_aligned,
+                 color=stim),
+             size=1.5) + 
+  labs(x="Median CV coverage", 
+       y = "Percent alignment", 
+       color="")+
+  geom_hline(yintercept =  alignCut)+
+  geom_vline(xintercept =  medianCvCut)+
+  ylim(c(0,100))+
+  xlim(c(0,1.1))+
+  theme(text = element_text(size=12))
+
+```
+
+```{r make_qc_cuts}
+
+designQC <- design %>% 
+  dplyr::filter(qcPass ==TRUE) 
+
+countsQC <- counts[,colnames(counts) %in% designQC$libid]
+
+#Make sure libraries in counts and metrics are in the same order
+countsQC  <- countsQC[,designQC$libid]
+
+pctPassQC <- round(nrow(designQC)/nrow(design) *100)
+
+# Clean up
+remove(counts)
+remove(design)
+
+```
+
+Overall, out of `r nrow(design)` libraries, `r nrow(design_qc)`, (`r pct_pass_qc`%) libraries passed quality control.
+
+```{r gene_filtering}
+
+countsTmp <- 
+    countsQC %>% 
+    as.data.frame() %>% 
+    mutate(gene = get_HGNC(rownames(.), type="protein_coding")) %>% 
+    # dplyr::select(gene, everything()) %>% 
+    as.data.table()
+
+## use data.table to aggregate/sum counts for duplicated HGNC symbols (way faster than stats::aggregate)
+
+# this also drops rows with HGNC.symbols==NA, which should include any non-protein-coding genes
+
+countsPC <- 
+    countsTmp[ 
+        , lapply(.SD, sum), by=gene, .SDcols=grep("^lib", colnames(countsTmp), value=TRUE)] %>% 
+    arrange(gene) %>% 
+    dplyr::filter(gene != "MTRNR2L1") %>% # exclude MTRNR2L1 
+    as.data.frame() %>% 
+    magrittr::set_rownames(., value=.$gene)
+
+countsPC <- countsPC[, -which(colnames(countsPC) == "gene")]
+
+# Changes in annotables adds a blank row to gene names matrix that can be excluded 
+countsPC <- countsPC[!rownames(countsPC) == "",]
+
+## filter lowly expressed genes
+
+# Define a function to filter out lowly expressed genes 
+gene_filter <- function(counts_in,  
+                        per_cutoff = 0.1, 
+                        counts_cutoff = 1){ 
+  # Keep genes with cpm of at least counts_cutoff in at least per_cutoff fraction of libraries 
+  # CPM normalize 
+  countsCpmNorm <- as.data.frame(t(t(counts_in*10^6)/colSums(counts_in))) 
+
+  # Filter out lowly expressed genes 
+  keepRows <- rowSums((countsCpmNorm) >= counts_cutoff) >= per_cutoff*ncol(countsCpmNorm) 
+  countsFiltered <- counts_in[keepRows,] 
+
+  return(countsFiltered) 
+}
+
+# Run function to filter lowly expressed genes 
+# counts_all_filtered <- gene_filter(counts_hgnc, 0.10) # all genes with HGNC symbols 
+countsPCFiltered <- gene_filter(countsPC, 0.10, 1)
+
+normalize_counts <- function(counts_in, method){ 
+  # normalize using tmm or deconvolution 
+  # tmm is good for bulk RNAseq 
+  # deconvolution is best for large datasets of single cell RNAseq 
+  # deconvolution is NOT recommended for smaller datasets (less than a few hundred cells) 
+
+  if(method == "decon"){ 
+    # Normalize using the deconvolution algorithm 
+    deconNormFactors <- computeSumFactors(as.matrix(counts_in)) 
+    countsNorm <- as.data.frame(t(t(counts_in)/deconNormFactors)) 
+  }
+
+  if(method == "tmm"){ 
+    # Normalize using the TMM algorithm  
+    dge <- DGEList(counts_in) 
+    dge <- calcNormFactors(dge) 
+    countsNorm <- cpm(dge, normalized.lib.sizes=TRUE) 
+  }
+
+  return(countsNorm) 
+}
+
+countsPCNorm <- normalize_counts(countsPCFiltered, "tmm") 
+# counts_all_norm <- normalize_counts(counts_all_filtered, "tmm")
+
+# Write out normalized counts  
+# Add HGNC symbols to gene names 
+# log 2 transform 
+
+countsOut <- log2(countsPCNorm + 1)
+
+write.csv(countsOut, file.path(dataDir, "TMM_normalized_log2_transformed_counts.csv"), quote=FALSE, row.names = TRUE)
+
+
+```
+
+#Gene Filtering
+
+A filter is applied to select protein coding genes with HGNC symbols. Genes with very low very low expression across all libraries are removed as these genes will not be informative in downstream analysis. This filter selects genes with a count of at least one per million reads in 10% of libraries. This results `r nrow(counts_pc_norm)` genes. The filtered genes are normalized using the TMM (trimmed mean of M values) algorithm.
+
+#Principal Component Analysis
+
+Principal component analysis was used to look for trends in gene expression in an unbiased manner.  
+
+```{r pca}
+#Run PCA on the normalized log2 transformed counts data
+pca = prcomp(log2(as.data.frame(t(countsPCNorm))+1), center=TRUE, scale=FALSE)
+
+#Get PCA resutls and merge with sample information stored in metrics
+sumPca = summary(pca)
+pcaScores= as.data.frame(pca$x)
+
+pdatscores <- merge(designQC, pcaScores, by.x = "libid", by.y="row.names")
+pc1Lab = paste("PC1 (", round(100*sumPca$importance[2, 1], 1),  "%)", sep="")
+pc2Lab = paste("PC2 (", round(100*sumPca$importance[2, 2], 1),  "%)", sep="")
+pc3Lab = paste("PC3 (", round(100*sumPca$importance[2, 3], 1),  "%)", sep="")
+pc4Lab = paste("PC4 (", round(100*sumPca$importance[2, 4], 1),  "%)", sep="")
+
+#Compute correlations between PCs and design variables 
+pcCors <- calc_PCcors(pca, designQC, id_col = "libid") %>%
+  t()
+
+```
+
+##PC1 and PC2
+
+
+```{r pca_plots_pc1_pc2, fig.width=9, fig.height=5}
+
+gPCA <- ggplot() + 
+  geom_point(data = pdatscores, 
+             aes(x=PC1, 
+                 y=PC2, 
+                 color = stim)) +
+  scale_color_manual(values = stimColors) +
+  labs(x = pc1Lab,
+       y = pc2Lab,
+       color= "")
+
+pdf(file.path(plotsDir,
+              "PC1_PC2_Stimulation.pdf"),
+    height=4,
+    width = 5)
+
+print(gPCA+
+        theme(text = element_text(size=14)))
+
+invisible(dev.off())
+```
+
+```{r make_volcano_plots}
+
+plot_volcano <- function(top_table_in,
+                         fc_cutoff = 1,
+                         p_cutoff = 0.05,
+                         fc_for_anno = 2.5,
+                         p_for_anno = 0.1,
+                         y_max = 2.5,
+                         title = "",
+                         color_labels = NULL,
+                         anno_type = "or"){
+  
+  top_table_in$gene_name <- rownames(top_table_in)
+
+  if(anno_type == "or"){
+    selected_genes <- top_table_in %>%
+  dplyr::filter(abs(logFC) > fc_for_anno | adj.P.Val < p_for_anno)
+  }
+  
+  if(anno_type == "and"){
+    selected_genes <- top_table_in %>%
+  dplyr::filter(abs(logFC) > fc_for_anno & adj.P.Val < p_for_anno)
+  }
+  
+  if(anno_type == "top20"){
+    selected_genes <- top_table_in[1:20,]
+  }
+
+g_volcano <- ggplot(data = top_table_in, aes(x=logFC, y=-log10(adj.P.Val), color = logFC>0)) +
+  geom_point(alpha=0.7, size=2.5, shape = 19) +
+  #theme(legend.position = "none") +
+  scale_color_manual(values = c("darkcyan", "red"), name = "", labels = color_labels)+
+  xlab("log2 fold change") + ylab("-log10 FDR")+ ggtitle(title) +
+  geom_vline(xintercept=fc_cutoff, color="black", linetype="dotted",size=1.0) +
+  geom_vline(xintercept=-1*fc_cutoff, color="black", linetype="dotted",size=1.0)+
+  geom_hline(yintercept=-log10(p_cutoff), color="black",linetype="dotted",size=1.0)+
+   geom_text_repel(data = selected_genes,
+             aes(x=logFC, y=-log10(adj.P.Val),label=gene_name), 
+             size=2.5, vjust=1,hjust=0.5, color="black")+
+  ylim(c(0,y_max))+
+  theme(text = element_text(size=12))
+
+return(g_volcano)
+
+}
+```
+
+
+```{r de_functions}
+save_DE_table <- function(top_genes, out_file){
+  top_genes$Gene <- rownames(top_genes)
+  top_genes <- top_genes %>%
+    dplyr::rename(log2FoldChange = logFC,
+                  pValue = P.Value,
+                  MultipleTestingCorrectedFDR = adj.P.Val) %>%
+    dplyr::select(Gene, log2FoldChange, pValue, MultipleTestingCorrectedFDR)
+  
+  write.csv(top_genes,
+            file.path(tables_dir,
+                      out_file),
+            row.names = F,
+            quote=F)
+}
+
+save_sig_table <- function(top_genes, 
+                           out_file,
+                           fdr_cut = 0.05,
+                           lfc_cut = 1){
+  
+  top_genes$Gene <- rownames(top_genes)
+  sig_genes <- top_genes %>%
+    dplyr::rename(log2FoldChange = logFC,
+                  pValue = P.Value,
+                  MultipleTestingCorrectedFDR = adj.P.Val) %>%
+    dplyr::filter(MultipleTestingCorrectedFDR <= fdr_cut,
+                  abs(log2FoldChange) >= lfc_cut) %>%
+    dplyr::select(Gene, log2FoldChange, pValue, MultipleTestingCorrectedFDR)
+  
+  write.csv(sig_genes,
+            file.path(tablesDir,
+                      out_file),
+            row.names = F,
+            quote=F)
+}
+
+get_sig_genes <- function(top_genes,
+                          lfc_cutoff = 1,
+                          fdr_cutoff = 0.05){
+  
+  top_genes$gene <- rownames(top_genes)
+  
+  sig_table <- top_genes %>%
+    dplyr::filter(abs(logFC) > lfc_cutoff,
+                  adj.P.Val < fdr_cutoff)
+  
+  sig_genes <- sig_table$gene
+  return(sig_genes)
+
+}
+
+get_top_n_genes <- function(top_genes,
+                            n = 20){
+  
+  top_genes$gene <- rownames(top_genes)
+  
+  top_n_table <- top_genes %>%
+    dplyr::arrange(adj.P.Val)
+  
+  top_n_table <- top_n_table[1:n,]
+  
+  top_n_genes <- top_n_table$gene
+  
+  return(top_n_genes)
+
+}
+```
+
+```{r make_fc_plots}
+
+#Sizes for html report
+font_size <- 14
+repel_size <- 3
+pt_size <- 3
+
+#Sizes for png export
+font_size <- 20
+repel_size <- 5
+pt_size <- 3
+
+
+plot_lfc_comp <- function(top_treat, 
+                          top_control,
+                          lim = 6.5,
+                          fdr_cut = 0.01,
+                          fc_cut = 1,
+                          xlabel = xvar,
+                          ylabel = yvar,
+                          plot_title = "",
+                          max_fc = 10,
+                          fc_cut_labels = 100){
+  
+  #select genes with large LFC
+selected_genes <- union(rownames(top_treat)[abs(top_treat$logFC) > fc_cut_labels],
+                            rownames(top_control)[abs(top_control$logFC) > fc_cut_labels])
+  
+#select genes that are sig DE in one comparison
+sig_genes_treat <- rownames(top_treat)[top_treat$adj.P.Val < fdr_cut &
+                                         abs(top_treat$logFC) > fc_cut]
+sig_genes_control <- rownames(top_control)[top_control$adj.P.Val < fdr_cut &
+                                            abs(top_control$logFC) > fc_cut]
+
+sig_genes_intersect <- intersect(sig_genes_treat, 
+                                 sig_genes_control)
+
+treat_match_idx <- match(rownames(top_treat),
+                            rownames(top_control))
+
+treat_control_fc <- data.frame("gene" = rownames(top_treat),
+                                 "treat_lfc" = top_treat$logFC,
+                                 "treat_fdr" = top_treat$adj.P.Val,
+                                 "treat_expr" = top_treat$AveExpr,
+                                 "gene_check" = rownames(top_control)[treat_match_idx],
+                                 "control_lfc" = top_control$logFC[treat_match_idx],
+                                 "control_fdr" = top_control$adj.P.Val[treat_match_idx],
+                                 "control_expr" = top_control$AveExpr[treat_match_idx])
+
+g <-ggplot()+
+  geom_point(data = treat_control_fc,
+             mapping = aes(x = control_lfc,
+                           y = treat_lfc),
+       color = "gray")+
+  geom_point(data = treat_control_fc[treat_control_fc$gene %in% selected_genes,],
+             mapping = aes(x = control_lfc,
+                           y = treat_lfc),
+       color = "gray",
+       size = pt_size)+
+  geom_point(data = treat_control_fc[treat_control_fc$gene %in% sig_genes_treat,],
+             mapping = aes(x = control_lfc,
+                           y = treat_lfc),
+       color = "red")+
+  geom_point(data = treat_control_fc[treat_control_fc$gene %in% selected_genes &
+                                     treat_control_fc$gene %in% sig_genes_treat,],
+             mapping = aes(x = control_lfc,
+                           y = treat_lfc),
+       color = "red",
+       size = pt_size)+
+  # geom_text_repel(data = cd28_madcam_fc[cd28_madcam_fc$cd28_fdr < fdr_cut,],
+  #            mapping = aes(x = cd28_lfc,
+  #                          y = madcam_lfc,
+  #                          label = gene),
+  #            size = repel_size)+  
+  geom_point(data = treat_control_fc[treat_control_fc$gene %in% sig_genes_control,],
+             mapping = aes(x = control_lfc,
+                           y = treat_lfc),
+       color = "blue")+
+  geom_point(data = treat_control_fc[treat_control_fc$gene %in% selected_genes &
+                                     treat_control_fc$gene %in% sig_genes_control,],
+             mapping = aes(x = control_lfc,
+                           y = treat_lfc),
+       color = "blue",
+       size = pt_size)+
+  # geom_text_repel(data = cd28_madcam_fc[cd28_madcam_fc$madcam_fdr < fdr_cut,],
+  #            mapping = aes(x = cd28_lfc,
+  #                          y = madcam_lfc,
+  #                          label = gene),
+  #            size = repel_size)+
+  geom_point(data = treat_control_fc[treat_control_fc$gene %in% sig_genes_intersect,],
+             mapping = aes(x = control_lfc,
+                           y = treat_lfc),
+       color = "purple")+
+  geom_point(data = treat_control_fc[treat_control_fc$gene %in% selected_genes &
+                                     treat_control_fc$gene %in% sig_genes_intersect,],
+             mapping = aes(x = control_lfc,
+                           y = treat_lfc),
+       color = "purple",
+       size = pt_size)+
+  geom_text_repel(data = treat_control_fc[treat_control_fc$gene %in% selected_genes,],
+             mapping = aes(x = control_lfc,
+                           y = treat_lfc,
+                           label = gene),
+             size = repel_size)+
+  geom_abline(slope=1, intercept = 0, color="gray30")+
+  geom_vline(xintercept = 0,
+             linetype = "dashed")+
+  geom_hline(yintercept = 0,
+             linetype = "dashed")+
+  theme(text = element_text(size=font_size),
+                       aspect.ratio = 1,
+        plot.title = element_text(hjust = 0.5))+
+  xlim(c(-1*max_fc,max_fc))+
+  ylim(c(-1*max_fc,max_fc))+
+  labs(x = xlabel,
+       y = ylabel,
+       title = plot_title)
+
+#print(g)
+
+return(g)
+
+
+
+}
+
+```
+
+# Differential expression 
+
+```{r diff_ex}
+
+#Differential expression according to stim
+
+designMat <- model.matrix(~designQC$stim)
+
+#simplify columns names so contrasts are easier to make later
+colnames(designMat) <- colnames(designMat) %>%
+  str_remove_all("designQC|stim") %>%
+  str_replace_all("\\+", "_") %>%
+  str_remove_all("\\$")
+
+vwts <- voomWithQualityWeights(countsPCNorm, design= designMat, plot=T, span = 0.1)
+
+#Try without quality weights
+#Try without quality weights
+#Qualitatively similar, produces less sig pvals
+
+#vwts_fib <- voom(counts_fib, design= design_mat_fib, plot=F, span=0.1)
+
+#Some samples are given much smaller weights than others
+#Something may be up with the 3hr fibs?
+# designQC$vwtsWeights <- vwts$targets$sample.weights[match(designQC$libid,
+#                                                              rownames(vwts$targets))]
+# 
+# ggplot(designQC,
+#        aes(x = libid,
+#            y = vwtsWeights,
+#            fill = stim))+
+#   geom_col()+
+#   scale_fill_manual(values = stimColors)
+
+# fit model
+vfit <-
+  lmFit(vwts)
+
+vfitEb <- eBayes(vfit)
+
+
+``` 
+
+```{r get_de_genes}
+
+topIFNG <- topTable(vfitEb, coef = "IFNG", sort.by = "P", number = Inf)
+topIL13 <- topTable(vfitEb, coef = "IL13", sort.by = "P", number = Inf)
+topIL17A <- topTable(vfitEb, coef = "IL17A", sort.by = "P", number = Inf)
+
+```
+
+```{r volcano_plots}
+
+plot_volcano(topIFNG, 
+            title = "IFNG stimulation",
+            color_labels = c("Dn in IFNG", "Up in IFNG"),
+            y_max = 15,
+            anno_type = "top20")
+
+plot_volcano(topIL13, 
+            title = "IL13 stimulation",
+            color_labels = c("Dn in IL13", "Up in IL13"),
+            y_max = 15,
+            anno_type = "top20")
+
+plot_volcano(topIL17A, 
+            title = "IL17A stimulation",
+            color_labels = c("Dn in IL17A", "Up in IL17A"),
+            y_max = 15,
+            anno_type = "top20")
+
+
+```
+
+```{r defineSignatures}
+
+#From table 2 in Dovrolis et al PMID: 36632136
+
+fibSig <- c(
+  "ICAM1", "VCP", "SLC16A5", "TRAM2", "HSP90B1", "OGFR", "AP3D1", "CDKN2B",
+  "ZKSCAN1", "TGM2", "SSR1", "RAB17", "RPS6KA2", "HNRNPU", "PDS5A", "SPRYD7",
+  "ATP9A", "RECQL", "IRF1", "ABCA5", "TPK1", "SMARCA2", "CCND1", "SASH1",
+  "NAMPT", "IL1RAP", "CEBPB", "CXCL5", "AVIL", "SLC9A6", "ROCK2", "RAMP3",
+  "S100A11", "STAT1", "PSME1", "TPM4", "HADHA", "CDC6", "UBXN4", "OCRL",
+  "SUPT4H1", "PTPN21", "HDLBP", "LETM1", "MMP1", "MELTF", "TAOK3", "SLC4A7",
+  "ASPH", "PPM1A", "AQP9", "CLEC7A", "PDLIM2", "TCF12", "STRN", "TNC",
+  "ACSL1", "GM2A", "PLCB1", "FBXW7", "TMEM38B", "HNRNPH3", "GATAD1", "SS18L1",
+  "DRAM1", "TMEM41B", "EIF4EBP2", "CCL2", "HSPA13", "CALM3", "MUT", "RABGAP1",
+  "VNN1", "ATP2C1", "IL7R", "TRIM22", "NUCB2", "RAP1A", "RMND5A", "CCNT2",
+  "C1QA", "SYNGR2", "PYHIN1", "SCD", "SERPING1", "ENDOD1", "DST", "EIF4G3",
+  "HNF4A", "CFB", "TRABD", "TMEM184B", "ARMCX3", "QKI", "KIAA1109", "DCAF4",
+  "SOCS3", "CADM1", "PATJ", "IFITM2", "HLA-DQB1", "TNFRSF1B", "NDUFA5", "CALD1",
+  "XPO1", "SNX13", "RANBP9", "TUBB6", "NOL7", "LRPPRC", "RYBP", "DYRK2",
+  "MYCBP2", "ARF6", "PFKFB3", "MBNL3", "SMC3", "LTN1", "SOCS1", "NDUFAF3",
+  "PRRC2C", "DEF8", "MLLT10", "ADAM9", "PHACTR2", "PAPSS2", "ARHGEF10", "SORL1",
+  "NUP210", "GPCPD1", "BMPR1A", "BAG2", "PGLYRP1", "MEST", "DLD", "SPAG9",
+  "ATRX", "DDAH2", "NEDD4L", "HEXIM1", "KAT6B", "RRAS2", "CHMP2B", "CDC5L",
+  "LIMK1", "CASP1", "TUSC2", "SLC7A11", "CD58", "ZNF292", "NRP2", "SERHL2",
+  "NDUFA6", "FBXL20", "SYF2", "BHLHE40", "ATM", "ZNF43", "PPP6C", "FLT3",
+  "ETS1", "MRPS25", "SETX", "OSBPL3", "PHF3", "KYNU", "CREBL2", "TFPI2",
+  "ADAMTS2", "CLDN1", "PHF21A", "RRM2", "DLG1", "RHOQ", "API5", "PLA2R1",
+  "SPON1", "MIEN1", "STX11", "IGFBP7", "FOXN3", "SERBP1", "GMFB", "KIAA0930",
+  "PEX1", "CASP4", "CBFA2T2", "COL4A1", "REL", "OAZ1", "SEMA3F", "BRD3",
+  "ZEB2", "DAAM1", "GIGYF2", "RARRES3", "ITGA6", "SCAMP3", "CD3E", "TNPO2",
+  "RNF14", "ARHGAP1", "ANXA3", "HIF1A", "PRKD3", "SBF1", "SKIL", "MECOM",
+  "APPBP2", "ESR1", "PHTF1", "ARMC8", "ARHGAP5", "BCAT1", "RNF6", "KBTBD11",
+  "PAFAH1B1", "COBLL1", "EDN2", "THEMIS2", "MGAT5", "MMP14", "GSR", "CDC14B",
+  "PAX8", "ATP6V1C1", "TAF4", "THRA", "FGFR1", "NDUFB8", "FEZ2", "UBE4A",
+  "PHLDA1", "ZNF81", "TRIB1", "PGM3", "NIPAL3", "NFYC", "CNBP", "OLFM1",
+  "MTDH"
+)
+
+
+```
+
+```{r moon_sig}
+
+moonSig <- read_xlsx(file.path(dataDir,
+                                   "Fibrosis-genes.xlsx"),
+                         sheet = 3)
+
+moonSig <- moonSig$Overlap...3
+moonSig <- moonSig[!is.na(moonSig)]
+
+```
+
+
+```{r morawski_sig}
+
+morawskiSig <- read_xlsx(file.path(dataDir,
+                                   "Fibrosis-genes.xlsx"),
+                         sheet = 1)
+
+```
+
+```{r fib_sig_visualization}
+
+hmapGenes <- morawskiSig$Gene[morawskiSig$Gene %in% rownames(countsPCNorm)]
+
+countsHmap <- log2(countsPCNorm[hmapGenes, designQC$libid] + 1)
+
+columnAnno <- HeatmapAnnotation(Stimulation = designQC$stim,
+                                col = list(Stimulation = stimColors))
+
+rowAnnoDF <- data.frame(
+  fibSig = hmapGenes %in% fibSig,
+  moonSig = hmapGenes %in% moonSig
+)
+
+rownames(rowAnnoDF) <- hmapGenes
+
+sigColors <- list(
+  fibSig = c("TRUE" = "black", "FALSE" = "white"),
+  moonSig = c("TRUE" = "black", "FALSE" = "white"))
+  
+  rowAnno <- rowAnnotation(df = rowAnnoDF, col = sigColors,
+                         width = unit(0.5, "cm"))
+
+
+scaledCounts <- t(scale(t(countsHmap))) 
+
+hmap <- Heatmap(scaledCounts,
+                name = "row z-score",
+                top_annotation = columnAnno,
+                left_annotation = rowAnno,
+                #cluster_columns = FALSE, 
+                row_names_gp = gpar(fontsize = 8),
+                show_column_names = FALSE,
+                show_row_names = TRUE)
+
+draw(hmap)
+
+pdf(file.path(plotsDir,
+              "Morawski_Fibroblast_Signature_Heatmap.pdf"),
+    height=6,
+    width = 5)
+
+draw(hmap)
+
+invisible(dev.off())
+
+
+```
+
+```{r run_statistics_selected_genes}
+
+
+selGenes <- c("COL1A1",
+              "COL6A3",
+              "COL15A1",
+              "IRF1",
+              "ACTA2",
+              "POSTN",
+              "LGR5",
+              "VCAM1")
+
+designQC <- bind_cols(designQC, 
+                      t(log2(countsPCNorm[selGenes,]+1)))
+
+
+geneStats <- designQC %>%
+  pivot_longer(cols = selGenes, 
+               names_to = "gene", 
+               values_to = "expression") %>%
+  dplyr::group_by(gene) %>%
+  rstatix::t_test(expression ~ stim, 
+                  ref.group = "Control",
+                  p.adjust.method = "none") %>%
+  dplyr::ungroup() %>%
+  dplyr::mutate(fdr = p.adjust(p, method = "fdr")) %>%
+  dplyr::arrange(fdr)
+
+write.csv(geneStats,
+            file.path(tablesDir,
+                      "Selected_Genes_Stats.csv"),
+            row.names = F,
+            quote = F)
+
+```
+
+```{r overlap_gene_sets}
+
+#Compute hypergeometric p-values for the overlap 
+
+
+computePHyper <- function(topTableIn, 
+                          geneSet,
+                          countsNorm,
+                          fdrCutoff = 0.05,
+                          lfcCutoff = 1){
+  
+  sigGenes <- rownames(topTableIn)[topTableIn$adj.P.Val < fdrCutoff & abs(topTableIn$logFC) > lfcCutoff]
+  
+  overlap <- length(intersect(sigGenes, geneSet))
+  
+  pval <- phyper(overlap - 1, 
+                 length(sigGenes), 
+                 nrow(countsNorm) - length(sigGenes), 
+                 length(geneSet),
+                 lower.tail = FALSE)
+  
+  return(pval)
+}
+
+
+geneSetStats <- data.frame(
+  geneSet = c("MoonSig", "FibSig", "MorawskiSig"),
+  IFNG = c(computePHyper(topIFNG, moonSig, countsPCNorm),
+           computePHyper(topIFNG, fibSig, countsPCNorm),
+           computePHyper(topIFNG, morawskiSig$Gene, countsPCNorm)),
+  IL13 = c(computePHyper(topIL13, moonSig, countsPCNorm),
+           computePHyper(topIL13, fibSig, countsPCNorm),
+           computePHyper(topIL13, morawskiSig$Gene, countsPCNorm)),
+  IL17A = c(computePHyper(topIL17A, moonSig, countsPCNorm),
+           computePHyper(topIL17A, fibSig, countsPCNorm),
+           computePHyper(topIL17A, morawskiSig$Gene, countsPCNorm))
+) %>%
+  pivot_longer(c("IFNG", "IL13", "IL17A"), 
+               names_to = "comparison", 
+               values_to = "pval") 
+
+
+#What proportion of genes in each gene set are DE?
+
+geneSetStats$fractionDE <- NA
+
+for(rowIdx in 1:nrow(geneSetStats)){
+  
+  if(geneSetStats$comparison[rowIdx] == "IFNG"){
+    topTableIn <- topIFNG
+  } else if(geneSetStats$comparison[rowIdx] == "IL13"){
+    topTableIn <- topIL13
+  } else if(geneSetStats$comparison[rowIdx] == "IL17A"){
+    topTableIn <- topIL17A
+  }
+  
+  if(geneSetStats$geneSet[rowIdx] == "MoonSig"){
+    sig <- moonSig
+  } else if(geneSetStats$geneSet[rowIdx] == "FibSig"){
+    sig <- fibSig
+  } else if(geneSetStats$geneSet[rowIdx] == "MorawskiSig"){
+    sig <- morawskiSig$Gene
+  }
+
+overlap <- length(intersect(get_sig_genes(topTableIn), 
+                            sig))
+
+nSigGenes <- length(sig)
+
+geneSetStats$fractionDE[rowIdx] <- overlap / nSigGenes
+  
+}
+
+gDotPlot <- geneSetStats %>%
+  dplyr::filter(geneSet != "MorawskiSig") %>%
+  dplyr::mutate(FDR = p.adjust(pval, method = "fdr")) %>%
+  ggplot(aes(y = comparison, 
+             x = geneSet, 
+             color = -log10(FDR),
+             size = fractionDE)) +
+  scale_color_viridis_c() +
+  geom_point() +
+  labs(x = "",
+       y = "",
+        color = "FDR (-log10)",
+       size = "Overlap with DE signatures\n(fraction of genes in set)") 
+
+
+pdf(file.path(plotsDir,
+              "Dotplot_GeneSetOverlap.pdf"),
+    height=4,
+    width = 6)
+
+print(gDotPlot)
+
+invisible(dev.off())
+
+
+```
+
+```{r separate_up_down}
+
+#Group into IFN up and down signatures
+
+get_sig_genes_dir <- function(topGenes,
+                              direction, 
+                          lfcCutoff = 1,
+                          fdrCutoff = 0.05){
+  
+  if(direction == "Up"){
+    sig_table <- topGenes %>%
+    dplyr::filter(logFC > lfcCutoff,
+                  adj.P.Val < fdrCutoff)
+    
+  }
+  
+  if(direction == "Dn"){
+    sig_table <- topGenes %>%
+    dplyr::filter(logFC < -1*lfcCutoff,
+                  adj.P.Val < fdrCutoff)
+    
+  }
+  
+  sig_table$gene <- rownames(sig_table)
+  
+  #Get up to the top 200 genes
+
+  if(nrow(sig_table) > 200){
+    sig_table <- sig_table[1:200,]
+  }
+  
+  sig_genes <- sig_table$gene
+  
+  return(sig_genes)
+
+}
+
+upGeneLists <- lapply(list(topIFNG, topIL13, topIL17A), 
+                         function(table) get_sig_genes_dir(topGenes = table,
+                                                           direction = "Up"))
+
+dnGeneLists <- lapply(list(topIFNG, topIL13, topIL17A), 
+                         function(table) get_sig_genes_dir(topGenes = table,
+                                                           direction = "Dn"))
+
+```
+
+```{r enrichment_of_up_down}
+
+library(enrichR)
+setEnrichrSite("Enrichr") # Human genes
+
+
+#Add database name to each list item before turning into a df
+
+getEnrichment <- function(geneList,
+                          dbsInput){
+  
+  enriched <-  enrichr(geneList, dbsInput)
+  
+  enriched <- enriched[sapply(enriched, nrow)>0]
+  enriched <- bind_rows(enriched, .id = "database")
+  #Hack to get plot function to show FDR
+  enriched$origPValue <- enriched$P.value
+  enriched$P.value <- p.adjust(enriched$P.value, 
+                           method = "fdr")
+  
+  enriched$Old.P.value <- NULL
+  enriched$Old.Adjusted.P.value <- NULL
+  
+  enriched$nGenes <- str_extract(enriched$Overlap, "[0-9]+") %>% 
+    as.numeric()
+  enriched$nSet <- str_extract(enriched$Overlap, "[0-9]+$") %>% 
+    as.numeric()
+  enriched$frac <- enriched$nGenes/enriched$nSet
+  
+  enriched <- enriched %>%
+    dplyr::arrange(origPValue)
+  
+  
+  return(enriched)
+}
+
+selectedDatabases <- c("Reactome_2022")
+
+enrichedUp <- lapply(upGeneLists,
+                     function(x) getEnrichment(x, selectedDatabases))
+
+
+enrichedDn <- lapply(dnGeneLists,
+                     function(x) getEnrichment(x, selectedDatabases))
+
+names(enrichedUp) <- c("IFNG", "IL13", "IL17A")
+names(enrichedDn) <- c("IFNG", "IL13", "IL17A")
+
+flattenList <- function(listIn){
+  
+   for(i in 1:length(listIn)){
+    listIn[[i]]$cytokine <- names(listIn)[[i]]
+  }
+
+  flattened <- as.data.frame(do.call(rbind, listIn))
+  
+  return(flattened)
+  
+}
+
+enrichedUpFlat <- flattenList(enrichedUp)
+enrichedDnFlat <- flattenList(enrichedDn)
+
+enrichedUpFlat$direction <- "Up"
+enrichedDnFlat$direction <- "Dn"
+
+enrichedCombined <- rbind(enrichedUpFlat,
+                          enrichedDnFlat)
+
+enrichedCombined <- enrichedCombined %>%
+  dplyr::mutate(condition = paste0(cytokine, "_", direction)) %>%
+  dplyr::select(-cytokine, -direction)
+```
+
+```{r enrichment_plots}
+
+enrichedDotPlot <- function(enrichedDF,
+                            plotName,
+                            tableName,
+                            fracCutoff = 0.05,
+                            pCutoff = 1e-2,
+                            nTerms = 5,
+                            figureHeight = 5,
+                            figureWidth = 8){
+  
+  #Remove numbers from term names
+  enrichedDF <- enrichedDF %>%
+    dplyr::mutate(Term = str_remove(Term, " R\\-HSA\\-[0-9]+")) 
+  
+  #Subset to pathways that are > fracCutoff or pCutoff for at least one set of conditions and take at most the top 10 terms from a condition
+enrichedPathways <- enrichedDF  %>% 
+  dplyr::filter(frac > fracCutoff ) %>%
+   dplyr::filter(`P.value` < pCutoff) %>%
+  dplyr::group_by(condition) %>%
+  dplyr::slice_min(`P.value`, n = nTerms)
+
+ enrichedDF <- enrichedDF  %>% 
+  dplyr::filter(Term %in% enrichedPathways$Term) %>% 
+   dplyr::select(Term, condition, frac, `P.value`) %>%
+  tidyr::complete(Term, condition, fill = list(frac = 0, `P.value` = 1)) 
+ 
+ mat <- enrichedDF %>% 
+  dplyr::select(frac, condition, Term) %>%  # drop unused columns to facilitate widening
+  dplyr::filter(Term %in% enrichedPathways$Term) %>% 
+  pivot_wider(id_cols = Term,
+              names_from = condition, 
+              values_from = frac,
+              values_fill = 0) %>% 
+  data.frame() # make df as tibbles -> matrix annoying
+row.names(mat) <- mat$Term  # put gene in `row`
+mat <- mat[,-1] #drop gene column as now in rows
+clust <- hclust(dist(mat %>% as.matrix()))
+
+ddgram <- as.dendrogram(clust) # create dendrogram
+ggtree_plot <- ggtree::ggtree(ddgram)
+ggtree_plot
+ 
+gEnrichmentPlot <- enrichedDF %>%
+   dplyr::mutate(Term = factor(Term, levels = clust$labels[clust$order]),
+                 condition = factor(condition, levels = c("IFNG_Up",
+                                                             "IFNG_Dn",
+                                                             "IL13_Up",
+                                                             "IL13_Dn",
+                                                             "IL17A_Up",
+                                                             "IL17A_Dn"))) %>%
+   ggplot(aes(x = condition, 
+              y = Term, 
+              color = -log10(`P.value`),
+              size = frac)) +
+   geom_point() +
+  scale_color_viridis_c(limits = c(0, 10),
+                        oob = scales::squish) +
+  scale_y_discrete(position = "right") +
+   labs(x = "",
+        y = "",
+        color = "-log10 adj P",
+        size = "Overlap with pathway") +
+   theme(text = element_text(size=12))
+
+
+pdf(file.path(plotsDir, plotName),
+    height = figureHeight,
+    width = figureWidth)
+print(cowplot::plot_grid(ggtree_plot, gEnrichmentPlot, nrow = 1, rel_widths = c(0.25,2), align = 'h'))
+
+invisible(dev.off())
+
+enrichedTable <- enrichedDF
+
+enrichedTable <- enrichedTable %>%
+  dplyr::select(Term, condition, `P.value`) %>%
+  dplyr::rename(`Condition` = condition,
+                `Adjusted P value` = `P.value`,
+                `Pathway` = Term) 
+
+write.csv(enrichedTable, 
+          file.path(tablesDir, tableName),
+          row.names = FALSE)
+
+return(gEnrichmentPlot)
+
+}
+
+enrichedDotPlot(enrichedCombined,
+                "enrichmentPValuePlot.pdf",
+                "enrichmentStatistics.csv",
+                figureHeight = 5,
+                figureWidth = 12)
+
+```
+
+
+```{r plot_ind_genes}
+
+plotGene <- function(gene,
+                      countsIn = countsPCNorm,
+                      designIn = designQC,
+                      savePlot = TRUE,
+                      logScale = TRUE){
+ 
+  #Make sure libs in design and counts are in the same order
+  if(sum(designIn$libid != colnames(countsIn))!= 0){
+    print("Check to make sure the order of libraries in counts and design match")
+    return(NULL)}
+  
+  #Add gene count into to design_in
+  
+  designIn$gene <- countsIn[rownames(countsIn) == gene,]
+  
+  if(logScale == TRUE){
+    designIn$gene <- log2(designIn$gene +1)
+  }
+
+  g_gene_exp <- ggplot(designIn,
+           aes(x = stim,
+               y = gene,
+               color = stim))+
+      geom_boxplot(outlier.shape = NA)+
+      geom_quasirandom(dodge.width = 0.8)+
+      scale_color_manual(values = stimColors)+
+      scale_y_continuous(limits = c(0, NA))+
+      labs(x = "",
+           y = "Log 2 TMM counts + 1",
+           title = gene,
+           #fill = "",
+           color = "")+
+      theme(axis.text.x = element_text(angle = 60, hjust = 1), 
+            plot.title = element_text(hjust = 0.5),
+            text = element_text(size=12)) +
+    guides(color="none")
+  
+   if(savePlot == TRUE){
+  filename <- file.path(plotsDir,
+                        paste("GenePlot",gene,"Log2Counts.pdf", sep = "_"))
+  
+  pdf(filename,
+      height = 3,
+      width = 3,
+      useDingbats = F)
+  print(g_gene_exp)
+  invisible(dev.off())
+  
+  }
+  
+  return(g_gene_exp)
+}  
+
+
+plotGene("ACTA2")
+
+#Loop over all genes in morawskiSig and plot them
+
+for(gene in morawskiSig$Gene){
+  
+  if(gene %in% rownames(countsPCNorm)){
+    plotGene(gene, 
+             countsIn = countsPCNorm,
+             designIn = designQC,
+             savePlot = TRUE,
+             logScale = TRUE)
+  } else {
+    print(paste("Gene", gene, "not found in countsPCNorm"))
+  }
+  
+}
+
+```
+
+
+
